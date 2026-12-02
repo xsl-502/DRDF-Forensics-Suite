@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forensight-drdf"
+version = "1.0.0"
+description = "Integrated Digital Forensics & Data Recovery Software Suite (DRDF Final Project)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["Pillow>=9.0", "numpy>=1.22"]
+
+[project.scripts]
+forensight = "forensight.cli:main"
