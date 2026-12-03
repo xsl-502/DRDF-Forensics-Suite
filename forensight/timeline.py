@@ -187,9 +187,10 @@ def analyze_agent_incident(
         for op in cleanup_ops
     )
 
+    missing_requests: List[str] = []
     if agent_committed:
         verdict = "SUPPORTED"
-        root_cause = "Agent committed the deletion in the database."
+        root_cause = "Agent committed the deletion transaction in the database."
     elif agent_rolled_back and cleanup_committed:
         verdict = "REFUTED"
         root_cause = (
@@ -199,6 +200,10 @@ def analyze_agent_incident(
     else:
         verdict = "INSUFFICIENT_EVIDENCE"
         root_cause = "Database audit logs do not conclusively link a COMMIT transaction to either actor."
+        missing_requests = [
+            "Preserve full database transaction log (WAL/binlog) covering the missing audit window with op_id/tx_id mapping.",
+            "Preserve complete LLM prompt context, tool-call response payloads, and agent runtime configuration.",
+        ]
 
     return {
         "claim": claim,
@@ -209,5 +214,6 @@ def analyze_agent_incident(
         "agent_rolled_back": agent_rolled_back,
         "cleanup_committed": cleanup_committed,
         "root_cause_summary": root_cause,
+        "missing_evidence_requests": missing_requests,
         "timeline": [asdict(t) for t in timeline],
     }

@@ -10,9 +10,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
-from .carving import CarvingEngine, reconstruct_orphaned_jpeg
+from .carving import (
+    CarvingEngine,
+    estimate_orphaned_jpeg_geometry,
+    reconstruct_orphaned_jpeg,
+)
 from .evidence import EvidenceVault
-from .filesystem import FAT32Analyzer, parse_partitions
+from .filesystem import FAT32Analyzer, NTFSAnalyzer, parse_partitions
 from .timeline import analyze_web_logs
 from .web_ui import serve_dashboard
 
@@ -41,26 +45,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("--recover-dir", type=Path, default=None)
     p_fs.add_argument("--keywords", nargs="*", default=[])
 
-    # 4. carve
+    # 4. ntfs-analyze
+    p_ntfs = sub.add_parser("ntfs-analyze", help="Parse NTFS $MFT records, decode DataRuns, and detect timestomping")
+    p_ntfs.add_argument("--image", required=True, type=Path)
+    p_ntfs.add_argument("--mft-offset", required=True, type=int)
+    p_ntfs.add_argument("--cluster-size", default=4096, type=int)
+    p_ntfs.add_argument("--recover-dir", type=Path, default=None)
+
+    # 5. carve
     p_carve = sub.add_parser("carve", help="Carve contiguous, in-order, and out-of-order fragmented files")
     p_carve.add_argument("--image", required=True, type=Path)
-    p_carve.add_argument("--mode", choices=["header-footer", "bgc", "heuristic-oobgc"], default="heuristic-oobgc")
+    p_carve.add_argument(
+        "--mode",
+        choices=["header-footer", "bgc", "naive-oobgc", "heuristic-oobgc"],
+        default="heuristic-oobgc",
+    )
     p_carve.add_argument("--block-size", type=int, default=4096)
     p_carve.add_argument("--out-dir", type=Path, default=None)
 
-    # 5. orphan-jpg
+    # 6. orphan-jpg
     p_orp = sub.add_parser("orphan-jpg", help="Reconstruct viewable JPEG from header-less orphaned fragment")
     p_orp.add_argument("--fragment", required=True, type=Path)
     p_orp.add_argument("--width", type=int, default=256)
     p_orp.add_argument("--height", type=int, default=256)
+    p_orp.add_argument("--auto-width", action="store_true", help="Automatically estimate optimal width via MCU seam coherence")
     p_orp.add_argument("--out", required=True, type=Path)
 
-    # 6. web-audit
+    # 7. web-audit
     p_web = sub.add_parser("web-audit", help="Detect automated scraping/burst activity in gateway logs")
     p_web.add_argument("--log", required=True, type=Path)
     p_web.add_argument("--opening", default="2026-07-15T10:00:00")
 
-    # 7. serve
+    # 8. serve
     p_srv = sub.add_parser("serve", help="Launch interactive Web Workbench for a case JSON")
     p_srv.add_argument("--case-json", required=True, type=Path)
     p_srv.add_argument("--port", type=int, default=8765)
@@ -92,14 +108,31 @@ def main(argv=None) -> int:
             "unallocated_entropy": analyzer.unallocated_entropy_summary(),
         }
         print(json.dumps(out, indent=2, ensure_ascii=False))
+    elif args.cmd == "ntfs-analyze":
+        raw = args.image.read_bytes()
+        ntfs = NTFSAnalyzer(raw, mft_offset=args.mft_offset, cluster_size=args.cluster_size)
+        recs = ntfs.parse_mft_records(recover_dir=args.recover_dir)
+        print(json.dumps([asdict(r) for r in recs], indent=2, ensure_ascii=False))
     elif args.cmd == "carve":
         engine = CarvingEngine(args.image.read_bytes(), block_size=args.block_size)
         summary = engine.carve(mode=args.mode, output_dir=args.out_dir)
         print(json.dumps(asdict(summary), indent=2, ensure_ascii=False))
     elif args.cmd == "orphan-jpg":
-        res = reconstruct_orphaned_jpeg(args.fragment.read_bytes(), width=args.width, height=args.height)
-        args.out.write_bytes(res["rebuilt_jpeg"])
-        print(json.dumps({k: v for k, v in res.items() if k not in ("rebuilt_jpeg", "preview_png")}, indent=2))
+        frag_bytes = args.fragment.read_bytes()
+        if args.auto_width:
+            est = estimate_orphaned_jpeg_geometry(frag_bytes, height=args.height)
+            best = est["best_reconstruction"]
+            args.out.write_bytes(best["rebuilt_jpeg"])
+            print(json.dumps({
+                "estimated_width": est["estimated_width"],
+                "best_norm_discontinuity": est["best_norm_discontinuity"],
+                "candidates": est["candidates"],
+                "sha256": best["sha256"],
+            }, indent=2))
+        else:
+            res = reconstruct_orphaned_jpeg(frag_bytes, width=args.width, height=args.height)
+            args.out.write_bytes(res["rebuilt_jpeg"])
+            print(json.dumps({k: v for k, v in res.items() if k not in ("rebuilt_jpeg", "preview_png")}, indent=2))
     elif args.cmd == "web-audit":
         res = analyze_web_logs(args.log.read_text(encoding="utf-8"), opening_time=args.opening)
         print(json.dumps(res, indent=2, ensure_ascii=False))

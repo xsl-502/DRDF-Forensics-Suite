@@ -142,7 +142,27 @@ class JPEGValidator(BaseValidator):
         if len(data) < 64 or not data.startswith(JPEG_SOI) or not data.endswith(JPEG_EOI):
             return False
         sos = self.find_sos_offset(data)
-        return (sos is not None) and self.scan_entropy_valid(data, sos)
+        if sos is None:
+            return False
+        # SOF0 geometry bound: compressed baseline JPEG does not exceed raw 24-bit RGB size + header
+        pos = 2
+        while pos + 9 < sos:
+            if data[pos] != 0xFF:
+                break
+            while pos < sos and data[pos] == 0xFF:
+                pos += 1
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            seg_len = struct.unpack_from(">H", data, pos)[0]
+            if marker in (0xC0, 0xC1, 0xC2) and pos + 7 <= sos:
+                h, w = struct.unpack_from(">HH", data, pos + 3)
+                if len(data) > (w * h * 3) + 8192:
+                    return False
+                break
+            pos += seg_len
+        return self.scan_entropy_valid(data, sos)
 
     @staticmethod
     def _huffman_mcu_exact_validate(data: bytes) -> bool:
@@ -408,10 +428,14 @@ class CarvingEngine:
                 pos = idx + 1
         return hits
 
+    def _is_zero_like_block(self, b: int) -> bool:
+        blk = self._blk(b)
+        return blk == b"\x00" * len(blk)
+
     def _prefix_bound(self, s1: int, ftype: str, used: Set[int], hdrs: Set[int], max_len: int) -> int:
         end = min(self.num_blocks - 1, s1 + max_len - 1)
         for b in range(s1 + 1, end + 1):
-            if b in used or b in hdrs:
+            if b in used or b in hdrs or self._is_zero_like_block(b):
                 end = b - 1
                 break
         if ftype == "jpg":
@@ -445,7 +469,7 @@ class CarvingEngine:
     def _suffix_bound(self, e2: int, f_off: int, ftype: str, used: Set[int], hdrs: Set[int], max_len: int) -> int:
         start = max(0, e2 - max_len + 1)
         for b in range(e2 - 1, start - 1, -1):
-            if b in used or b in hdrs:
+            if b in used or b in hdrs or self._is_zero_like_block(b):
                 start = b + 1
                 break
         if ftype == "jpg":
@@ -467,8 +491,17 @@ class CarvingEngine:
         max_gap_blocks: int = 40,
         max_reverse_dist: int = 64,
         output_dir: Optional[Path] = None,
+        strict_jpeg: bool = True,
     ) -> CarvingSummary:
-        """Run carving in mode: 'header-footer', 'bgc', or 'heuristic-oobgc'."""
+        """
+        Run carving in mode:
+          - 'header-footer'   : Contiguous baseline
+          - 'bgc'             : Standard in-order Bi-fragmentation Gap Carving
+          - 'naive-oobgc'     : Unpruned Out-of-Order BGC (ablation baseline)
+          - 'heuristic-oobgc' : Full proposed structural-pruned Out-of-Order BGC
+        If strict_jpeg=False, bypasses Exact Huffman MCU check (uses permissive libjpeg/Pillow only)
+        to demonstrate false-positive rates in validator ablation studies.
+        """
         t0 = time.perf_counter()
         if output_dir:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -476,7 +509,24 @@ class CarvingEngine:
         cands = fast_rej = full_val = 0
         used: Set[int] = set()
         artifacts: List[CarvedArtifact] = []
-        all_hdrs = {b for b in range(self.num_blocks) if any(self._blk(b).startswith(s) for s in FOREIGN_HEADERS)}
+        use_pruning = (mode == "heuristic-oobgc")
+        all_hdrs = {b for b in range(self.num_blocks) if any(self._blk(b).startswith(s) for s in FOREIGN_HEADERS)} if use_pruning else set()
+
+        def _validate_candidate(val: BaseValidator, ftype: str, cand: bytes) -> Tuple[bool, bool]:
+            """Returns (passed_fast, passed_full)."""
+            if ftype == "jpg" and not strict_jpeg:
+                # Permissive baseline: check header/footer only, then Pillow decode
+                if not (cand.startswith(JPEG_SOI) and cand.endswith(JPEG_EOI)):
+                    return False, False
+                try:
+                    with Image.open(io.BytesIO(cand)) as im:
+                        im.load()
+                    return True, True
+                except Exception:
+                    return True, False
+            if not val.fast_check(cand):
+                return False, False
+            return True, val.full_validate(cand)
 
         def record(ftype: str, data: bytes, frags: List[Tuple[int, int]], gap: int, order: str):
             idx = len(artifacts) + 1
@@ -503,15 +553,16 @@ class CarvingEngine:
                 for e2, f_off in footers:
                     if e2 < s1 or e2 in used or (e2 - s1 + 1) > max_file_blocks:
                         continue
-                    if mode == "heuristic-oobgc" and any(b in used or b in all_hdrs for b in range(s1 + 1, e2 + 1)):
+                    if use_pruning and any(b in used or b in all_hdrs for b in range(s1 + 1, e2 + 1)):
                         break
                     cands += 1
                     cand = val.trim_footer(self._rng(s1, e2), f_off, (e2 - s1) * self.block_size)
-                    if not val.fast_check(cand):
+                    ok_fast, ok_full = _validate_candidate(val, ftype, cand)
+                    if not ok_fast:
                         fast_rej += 1
                         continue
                     full_val += 1
-                    if val.full_validate(cand):
+                    if ok_full:
                         record(ftype, cand, [(s1, e2)], 0, "contiguous")
                         used.update(range(s1, e2 + 1))
                         found = True
@@ -527,27 +578,33 @@ class CarvingEngine:
             for s1 in unmatched:
                 if s1 in used:
                     continue
-                e1_max = self._prefix_bound(s1, ftype, used, all_hdrs, max_file_blocks - 1) if mode == "heuristic-oobgc" else min(self.num_blocks - 1, s1 + max_file_blocks - 2)
+                e1_max = self._prefix_bound(s1, ftype, used, all_hdrs, max_file_blocks - 1) if use_pruning else min(self.num_blocks - 1, s1 + max_file_blocks - 2)
                 found = False
                 for e2, f_off in footers:
                     if found or e2 in used or not (s1 < e2 <= s1 + max_file_blocks + max_gap_blocks - 1):
                         continue
-                    s2_min = self._suffix_bound(e2, f_off, ftype, used, all_hdrs, max_file_blocks - 1) if mode == "heuristic-oobgc" else s1 + 2
-                    for e1 in range(min(e1_max, e2 - 2), s1 - 1, -1):
+                    s2_min = self._suffix_bound(e2, f_off, ftype, used, all_hdrs, max_file_blocks - 1) if use_pruning else s1 + 2
+                    e1_iter = range(min(e1_max, e2 - 2), s1 - 1, -1) if use_pruning else range(s1, min(e1_max, e2 - 2) + 1)
+                    for e1 in e1_iter:
                         if found:
                             break
+                        if any(b in used for b in range(s1, e1 + 1)):
+                            continue
                         for s2 in range(max(s2_min, e1 + 2), e2 + 1):
                             g = s2 - e1 - 1
                             if g < 1 or g > max_gap_blocks or (e1 - s1 + 1) + (e2 - s2 + 1) > max_file_blocks:
                                 continue
+                            if any(b in used for b in range(s2, e2 + 1)):
+                                continue
                             cands += 1
                             p1, p2 = self._rng(s1, e1), self._rng(s2, e2)
                             cand = val.trim_footer(p1 + p2, f_off, len(p1) + (e2 - s2) * self.block_size)
-                            if not val.fast_check(cand):
+                            ok_fast, ok_full = _validate_candidate(val, ftype, cand)
+                            if not ok_fast:
                                 fast_rej += 1
                                 continue
                             full_val += 1
-                            if val.full_validate(cand):
+                            if ok_full:
                                 record(ftype, cand, [(s1, e1), (s2, e2)], g, "in-order")
                                 used.update(range(s1, e1 + 1))
                                 used.update(range(s2, e2 + 1))
@@ -563,7 +620,7 @@ class CarvingEngine:
             for s1 in still_unmatched:
                 if s1 in used:
                     continue
-                e1_max = self._prefix_bound(s1, ftype, used, all_hdrs, max_file_blocks - 1)
+                e1_max = self._prefix_bound(s1, ftype, used, all_hdrs, max_file_blocks - 1) if use_pruning else min(self.num_blocks - 1, s1 + max_file_blocks - 2)
                 found = False
                 rev_footers = sorted(
                     [(e2, f_off) for (e2, f_off) in footers if e2 not in used and e2 < s1 and (s1 - e2) <= max_reverse_dist],
@@ -572,21 +629,27 @@ class CarvingEngine:
                 for e2, f_off in rev_footers:
                     if found:
                         break
-                    s2_min = self._suffix_bound(e2, f_off, ftype, used, all_hdrs, max_file_blocks - 1)
-                    for e1 in range(e1_max, s1 - 1, -1):
+                    s2_min = self._suffix_bound(e2, f_off, ftype, used, all_hdrs, max_file_blocks - 1) if use_pruning else max(0, e2 - max_file_blocks + 2)
+                    e1_iter = range(e1_max, s1 - 1, -1) if use_pruning else range(s1, e1_max + 1)
+                    for e1 in e1_iter:
                         if found:
                             break
+                        if any(b in used for b in range(s1, e1 + 1)):
+                            continue
                         for s2 in range(s2_min, e2 + 1):
                             if (e1 - s1 + 1) + (e2 - s2 + 1) > max_file_blocks:
+                                continue
+                            if any(b in used for b in range(s2, e2 + 1)):
                                 continue
                             cands += 1
                             p1, p2 = self._rng(s1, e1), self._rng(s2, e2)
                             cand = val.trim_footer(p1 + p2, f_off, len(p1) + (e2 - s2) * self.block_size)
-                            if not val.fast_check(cand):
+                            ok_fast, ok_full = _validate_candidate(val, ftype, cand)
+                            if not ok_fast:
                                 fast_rej += 1
                                 continue
                             full_val += 1
-                            if val.full_validate(cand):
+                            if ok_full:
                                 record(ftype, cand, [(s1, e1), (s2, e2)], s1 - e2 - 1, "out-of-order")
                                 used.update(range(s1, e1 + 1))
                                 used.update(range(s2, e2 + 1))
@@ -677,4 +740,63 @@ def reconstruct_orphaned_jpeg(
         "rebuilt_jpeg": rebuilt,
         "preview_png": png_bytes,
         "sha256": hashlib.sha256(rebuilt).hexdigest(),
+    }
+
+
+def estimate_orphaned_jpeg_geometry(
+    fragment_bytes: bytes,
+    candidate_widths: Tuple[int, ...] = (128, 160, 192, 224, 256, 320, 384, 512),
+    height: int = 256,
+    quality: int = 86,
+    subsampling: int = 0,
+) -> Dict:
+    """
+    Automatic Image Width Estimation for header-less Orphaned JPEG fragments
+    (Course Lecture: FileCarving.pptx S18 & Carving Orphaned JPEG S26-29).
+
+    Evaluates inter-MCU-row spatial coherence across candidate widths W:
+      D(W) = mean_{k, x} |I(8k, x) - I(8k - 1, x)| / (std(I_active) + eps)
+    When W != W_true, MCU rows wrap prematurely or late, causing diagonal striping
+    and high cross-MCU-row discontinuity D(W). At W == W_true, adjacent MCU rows
+    align spatially, minimizing D(W).
+    """
+    import numpy as np
+
+    scores: List[Dict] = []
+    best_w = candidate_widths[0]
+    best_score = float("inf")
+    best_res: Optional[Dict] = None
+
+    for w in candidate_widths:
+        res = reconstruct_orphaned_jpeg(
+            fragment_bytes, width=w, height=height, quality=quality, subsampling=subsampling
+        )
+        arr = np.asarray(Image.open(io.BytesIO(res["preview_png"])).convert("RGB"), dtype=np.float32)
+        # Exclude flat-gray padded bottom rows where row variance < 2.0
+        row_std = arr.std(axis=(1, 2))
+        valid_rows = int(np.sum(row_std > 2.0))
+        # Use active decoded region (at least 24 rows)
+        h_act = max(24, min(arr.shape[0], (valid_rows // 8) * 8))
+        act = arr[:h_act]
+        # Measure boundary discontinuity across 8-pixel MCU row seams relative to interior smoothness
+        mcu_seams = np.mean(np.abs(act[8::8] - act[7:-1:8])) if h_act >= 16 else 999.0
+        interior = np.mean(np.abs(act[1:] - act[:-1])) + 1e-4
+        norm_discontinuity = float(mcu_seams / interior)
+        scores.append({
+            "width": w,
+            "active_rows": h_act,
+            "mcu_seam_mad": round(float(mcu_seams), 3),
+            "norm_discontinuity": round(norm_discontinuity, 4),
+        })
+        if norm_discontinuity < best_score:
+            best_score = norm_discontinuity
+            best_w = w
+            best_res = res
+
+    assert best_res is not None
+    return {
+        "estimated_width": best_w,
+        "best_norm_discontinuity": round(best_score, 4),
+        "candidates": scores,
+        "best_reconstruction": best_res,
     }
